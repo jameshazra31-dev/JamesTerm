@@ -1,0 +1,103 @@
+name: JamesTerm APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jamesterm-apk
+  cancel-in-progress: true
+jobs:
+  android:
+    name: JamesTerm ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: scarif-labs/horus
+          ref: 02d6fdd495c3d1959054ac4f9200a7fe5ce6edaa
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          # The action's default includes the retired SDK "tools" package.
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install repository toolchain
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' || github.ref != 'refs/heads/main' }}
+      - run: npm ci --no-audit --no-fund
+      - name: Apply JamesTerm branding and retain upstream license
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          app = Path("android/app")
+          src = app / "src/main"
+          gradle = app / "build.gradle"
+          old = 'applicationId "com.scariflabs.horus"'
+          assert gradle.read_text().count(old) == 1
+          gradle.write_text(gradle.read_text().replace(old, 'applicationId "app.jamesterm.mobile"'))
+          for strings in (src / "res").glob("values*/strings.xml"):
+              strings.write_text(strings.read_text().replace("Horus", "JamesTerm"))
+          check = Path("scripts/ci/verify-apk.js")
+          check.write_text(check.read_text().replace("com.scariflabs.horus", "app.jamesterm.mobile"))
+          assets = src / "assets"
+          assets.mkdir(exist_ok=True)
+          (assets / "Horus-LICENSE.txt").write_bytes(Path("LICENSE").read_bytes())
+          icon = src / "res/drawable/jt_icon.xml"
+          icon.parent.mkdir(exist_ok=True)
+          icon.write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#0A1726" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#46F0BD" android:pathData="M24,33l7,-7l27,27l-27,27l-7,-7l20,-20z"/>
+              <path android:fillColor="#F8FAFF" android:pathData="M54,70h29v9h-29z"/>
+          </vector>''')
+          manifest = src / "AndroidManifest.xml"
+          manifest.write_text(manifest.read_text().replace("@mipmap/ic_launcher_round", "@drawable/jt_icon").replace("@mipmap/ic_launcher", "@drawable/jt_icon"))
+          PY
+      - name: Compile release with embedded JS and native runtime
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace --max-workers=2
+      - name: Check native libraries, sign test build and verify signature
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          node scripts/ci/verify-apk.js "$apk"
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          export JT_PASS="$(openssl rand -hex 32)"
+          key="$RUNNER_TEMP/jamesterm.p12"
+          trap 'rm -f "$key"' EXIT
+          keytool -genkeypair -storetype PKCS12 -keystore "$key" -storepass:env JT_PASS -keypass:env JT_PASS -alias testing -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=JamesTerm Test"
+          mkdir -p out
+          result=out/JamesTerm-arm64.apk
+          "$tools/apksigner" sign --ks "$key" --ks-pass env:JT_PASS --key-pass env:JT_PASS --out "$result" "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$result"
+          "$tools/aapt" dump badging "$result" > "$RUNNER_TEMP/info"
+          grep -F "application-label:'JamesTerm'" "$RUNNER_TEMP/info"
+          cp LICENSE out/Horus-LICENSE.txt
+          cd out
+          sha256sum *.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: JamesTerm-arm64
+          path: |
+            out/*.apk
+            out/SHA256SUMS
+            out/Horus-LICENSE.txt
+          if-no-files-found: error
+          retention-days: 14
